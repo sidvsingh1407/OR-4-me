@@ -14,6 +14,63 @@ class CrawlerEngine {
     this.validator = getCrawlerValidationEngine();
     this.checkpointEngine = getCheckpointEngine();
     this.timeoutManager = getTimeoutManager();
+    this.circuitBreakerThreshold = 3;
+    this.circuitCooldownMs = 24 * 60 * 60 * 1000; // 24 hours
+  }
+
+  _getCircuitState(pluginName) {
+    try {
+      const props = PropertiesService.getScriptProperties();
+      const raw = props.getProperty(`CB_${pluginName}`);
+      return raw ? JSON.parse(raw) : { failures: 0, openUntil: 0, lastError: '' };
+    } catch (e) {
+      return { failures: 0, openUntil: 0, lastError: '' };
+    }
+  }
+
+  _saveCircuitState(pluginName, state) {
+    try {
+      PropertiesService.getScriptProperties().setProperty(`CB_${pluginName}`, JSON.stringify(state));
+    } catch (e) {
+      this.logger.warn('CrawlerEngine', 'CircuitBreaker', `Could not persist state for ${pluginName}`, e);
+    }
+  }
+
+  _isCircuitOpen(pluginName) {
+    const state = this._getCircuitState(pluginName);
+    if (state.openUntil && Date.now() < state.openUntil) {
+      this.logger.warn(
+        'CrawlerEngine',
+        'CircuitBreaker',
+        `Skipping ${pluginName} until ${new Date(state.openUntil).toISOString()} (${state.lastError})`
+      );
+      return true;
+    }
+    return false;
+  }
+
+  _recordPluginResult(pluginName, ok, errorMessage) {
+    if (ok) {
+      this._saveCircuitState(pluginName, { failures: 0, openUntil: 0, lastError: '' });
+      return;
+    }
+    const prev = this._getCircuitState(pluginName);
+    const failures = (prev.failures || 0) + 1;
+    const isRateLimitOrMissing = /429|404/.test(String(errorMessage || ''));
+    const shouldOpen = failures >= this.circuitBreakerThreshold || (isRateLimitOrMissing && failures >= 2);
+    const openUntil = shouldOpen ? Date.now() + this.circuitCooldownMs : 0;
+    this._saveCircuitState(pluginName, {
+      failures: failures,
+      openUntil: openUntil,
+      lastError: String(errorMessage || '').slice(0, 180)
+    });
+    if (shouldOpen) {
+      this.logger.warn(
+        'CrawlerEngine',
+        'CircuitBreaker',
+        `Opened 24h circuit breaker for ${pluginName} after ${failures} failure(s): ${errorMessage}`
+      );
+    }
   }
 
   /**
@@ -50,6 +107,10 @@ class CrawlerEngine {
          continue;
       }
 
+      if (this._isCircuitOpen(pluginName)) {
+        continue;
+      }
+
       try {
         pluginInstance.initialize();
 
@@ -80,7 +141,11 @@ class CrawlerEngine {
            const rejectedRecords = [];
 
            for (const raw of rawItems) {
-              try {
+              if (this._isCircuitOpen(pluginName)) {
+        continue;
+      }
+
+      try {
                  const normalized = pluginInstance.normalize(raw);
                  const validResult = this.validator.validate(normalized);
 
@@ -119,7 +184,11 @@ class CrawlerEngine {
            // Log rejected stats and save to a RejectionDB table
            if (rejectedRecords.length > 0) {
               this.logger.info('CrawlerEngine', 'Validation', `${pluginName} rejected ${rejectedRecords.length} records.`, { sample: rejectedRecords[0] });
-              try {
+              if (this._isCircuitOpen(pluginName)) {
+        continue;
+      }
+
+      try {
                   const db = getDatabase();
                   db.batchInsert('RejectedCrawls', rejectedRecords.map(r => ({
                      crawlerName: pluginName,
@@ -141,9 +210,11 @@ class CrawlerEngine {
         if (!hasMore) {
            pluginInstance.cleanup();
         }
+        this._recordPluginResult(pluginName, true, '');
 
       } catch (pluginError) {
         this.logger.error('CrawlerEngine', 'PluginExecution', `${pluginName} failed execution`, pluginError);
+        this._recordPluginResult(pluginName, false, pluginError && pluginError.message ? pluginError.message : String(pluginError));
         // We do not rethrow. Let other plugins run.
       }
     }
